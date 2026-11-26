@@ -3983,23 +3983,8 @@ static bool topKTuned(int64_t topK) {
 // second time (duplicate indices, missing ones). A sparse indexer's scores hit
 // that case on long rows with a dense band of near-equal scores. So on BMG-G31
 // every row of a tuned topK takes the exact select here, whatever its row
-// count and width (up to kMaxWidth); the rule below is then only the speed
-// rule. VLLM_XPU_TOPK_RADIX_RULE=1 restores it as the dispatch rule.
-static bool exactForAllRows() {
-  static const bool exact = [] {
-    const char* v = std::getenv("VLLM_XPU_TOPK_RADIX_RULE");
-    return !(v != nullptr && v[0] == '1' && v[1] == '\0');
-  }();
-  return exact;
-}
-
-// Loose upper bound on the rows tested before the device is known (BMG-G31
-// has 32 Xe cores); the device's own count is checked after it.
-static constexpr int64_t kMaxRowsBound = 128;
-
-static int64_t minWidthFor(int64_t topK) {
-  return topK <= 1024 ? 32768 : std::max<int64_t>(45056, 22 * topK);
-}
+// count and width (up to kMaxWidth); the speed rule above is the measurement
+// record, not the dispatch rule.
 
 // What the rule needs of a device, decided once per device index: it is a
 // BMG-G31 that can run the work-group size and has its Xe-core count and SLM
@@ -4078,20 +4063,18 @@ static std::optional<ArenaLayout> wideRowLayout(
     int64_t stride1,
     int64_t topK,
     int64_t nextN) {
-  const bool exactAll = exactForAllRows();
-  if (!topKTuned(topK) || numRows < 1 ||
-      (!exactAll && numRows > kMaxRowsBound) || !logits.defined() ||
+  if (!topKTuned(topK) || numRows < 1 || !logits.defined() ||
       logits.dim() != 2)
     return std::nullopt;
   const int64_t width = logits.size(1);
-  if ((!exactAll && width < minWidthFor(topK)) || width > kMaxWidth)
+  if (width > kMaxWidth)
     return std::nullopt;
   // The device is queried only for a tensor that is on one, and its decision
   // is cached per device.
   if (!logits.is_xpu()) return std::nullopt;
   const int deviceIndex = logits.device().index();
   const DeviceCaps* caps = capsFor(deviceIndex);
-  if (caps == nullptr || (!exactAll && numRows > caps->xeCores))
+  if (caps == nullptr)
     return std::nullopt;
   if (!legalCommon(logits, indices, numRows, stride0, stride1, topK))
     return std::nullopt;
