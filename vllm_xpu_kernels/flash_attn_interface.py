@@ -117,14 +117,6 @@ _LOGGED_META_CACHE = False
 INT8_DOT_DECODE = True
 _LOGGED_INT8_DOT = False
 
-# The spec-decode fast path takes the caller's ``num_splits_kv`` (the split
-# count over KV blocks) as the decode path does, and passes it to the paged
-# decode kernel for every query row. None keeps get_num_splits' pick, which
-# it derives from max_seqlen_k: under XPUGraph capture that is the capture
-# batch's max_seqlen_k, and every replay keeps the count it gave.
-# SPEC_DECODE_NUM_SPLITS tells callers the fast path honours the argument.
-SPEC_DECODE_NUM_SPLITS = True
-
 # INT8 per-token-head KV at prefill (``int8_prefill`` with an INT8 KV cache, a
 # bfloat16 query, paged causal attention without window or sinks, head size
 # 256): the chunk-prefill kernel reads the int8 codes and fp32 scales in place
@@ -232,11 +224,8 @@ def _spec_decode_varlen_fwd(
     softcap,
     meta_cache=None,
     int8_dot=False,
-    num_splits_kv=None,
 ):
-    """Decode causal query rows, including empty requests and query padding.
-    ``num_splits_kv``: the KV split count for every row (None: the kernel's
-    get_num_splits)."""
+    """Decode causal query rows, including empty requests and query padding."""
     (cu_seqlens_q_spec, dummy_cu_seqlens_k, seqused_k_spec, block_table_spec,
      is_padding) = _cached_spec_decode_metadata(meta_cache, cu_seqlens_q,
                                                 seqused_k, block_table,
@@ -268,7 +257,7 @@ def _spec_decode_varlen_fwd(
         softcap,
         False,  # return_softmax
         None,  # gen
-        num_splits_kv,  # num_splits (None: the kernel's get_num_splits)
+        None,  # num_splits (let the kernel pick via get_num_splits)
         False,  # is_mix_batch
         None,  # splits_per_seq
         None,  # work_list
@@ -789,7 +778,6 @@ def flash_attn_varlen_func(
                     softcap,
                     spec_decode_meta_cache,
                     int8_dot,
-                    num_splits_kv=num_splits_kv,
                 )
 
             out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
