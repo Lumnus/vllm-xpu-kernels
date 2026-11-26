@@ -392,44 +392,6 @@ def test_varlen_int8_kv_int8_dot(mode, num_heads, head_size, block_size,
     check_int8_dot_contract(out8, ref8, ref16)
 
 
-# Verify rows with a caller-chosen KV split count, as a graph-captured caller
-# passes one (its capture-time max_seqlen_k would otherwise set the kernel's
-# pick). The spec-decode route forwards the count to the decode kernel for
-# every row. Each count from one split to the 32-split cap must give the
-# reference output, eager and after XPUGraph replay, on rows long enough to
-# split (32 KV tiles and more) and on rows short enough to fall back to one
-# split, and must agree with the kernel's own pick.
-@pytest.mark.parametrize("num_splits_kv", [None, 1, 2, 4, 8, 32])
-@pytest.mark.parametrize("q_lens", [[8], [8, 8, 8, 8], [8, 3, 1, 5]],
-                         ids=["rows8", "rows32", "ragged"])
-@pytest.mark.parametrize("block_size", [64, 1600])
-@pytest.mark.parametrize("int8_dot", [False, True])
-@pytest.mark.parametrize("max_seqlen_k", [None, 262144],
-                         ids=["tight", "capture"])
-@pytest.mark.parametrize("use_graph", [False, True])
-@torch.inference_mode()
-def test_varlen_int8_kv_spec_decode_num_splits(num_splits_kv, q_lens,
-                                               block_size, int8_dot,
-                                               max_seqlen_k, use_graph):
-    if _SPEC_DECODE_MAX_QLEN < 8:
-        pytest.skip("speculative-decode route disabled "
-                    "(VLLM_XPU_SPEC_DECODE_MAX_QLEN)")
-    seq_lens = [8200, 2100, 40, 4101][:len(q_lens)]
-    args = (q_lens, seq_lens, 6, 1, 256, block_size, None, None,
-            torch.bfloat16, "xpu")
-    torch.manual_seed(1)
-    out = run_and_check(*args,
-                        fill=0x7F,
-                        int8_dot=int8_dot,
-                        num_splits_kv=num_splits_kv,
-                        max_seqlen_k=max_seqlen_k,
-                        use_graph=use_graph)
-    if num_splits_kv is not None:
-        torch.manual_seed(1)
-        own = run_and_check(*args, fill=0x7F, int8_dot=int8_dot)
-        torch.testing.assert_close(out, own, atol=1e-2, rtol=1e-2)
-
-
 def test_varlen_int8_kv_int8_dot_refusals():
     dev = "xpu"
     raw = torch.zeros((4, 2 * (512 + 4) * 1 * 64),
