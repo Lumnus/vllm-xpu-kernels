@@ -1817,6 +1817,7 @@ def test_decode_paged_kv_sink_row_mapping(
             num_splits_kv=num_splits_kv,
             return_softmax_lse=True,
             seqused_k=seq_k,
+            out=torch.empty_like(q),
         )
 
     if use_graph:
@@ -1953,7 +1954,8 @@ def test_varlen_with_cross_layer_paged_kv(
                                       causal=False,
                                       block_table=block_tables,
                                       window_size=window_size,
-                                      s_aux=None)
+                                      s_aux=None,
+                                      out=torch.empty_like(q))
 
     kv_inputs = [
         maybe_quantized_query, maybe_quantized_key_cache,
@@ -2257,7 +2259,8 @@ def test_decode_with_cross_layer_paged_kv(
                                       v_descale=v_descale.expand(scale_shape)
                                       if v_descale is not None else None,
                                       window_size=window_size,
-                                      s_aux=None)
+                                      s_aux=None,
+                                      out=torch.empty_like(q))
 
     kv_inputs = [
         maybe_quantized_query, maybe_quantized_key_cache,
@@ -2373,7 +2376,8 @@ def test_spec_decode_uniform_qlen(
                                       causal=True,
                                       block_table=block_tables,
                                       window_size=list(window_size),
-                                      s_aux=sink)
+                                      s_aux=sink,
+                                      out=torch.empty_like(q))
 
     fai._spec_decode_varlen_fwd = _traced
     try:
@@ -2456,7 +2460,8 @@ def test_spec_decode_varlen_graph_replay(query_lens, window_size, dtype,
         return flash_attn_varlen_func(
             query, key_cache, value_cache, 8, boundaries, 2200,
             seqused_k=seq_k, softmax_scale=128**-0.5, causal=True,
-            block_table=block_tables, window_size=window_size, s_aux=sink)
+            block_table=block_tables, window_size=window_size, s_aux=sink,
+            out=torch.empty_like(query))
 
     set_lengths(query_lens)
     run()
@@ -2534,6 +2539,9 @@ def test_spec_decode_varlen_kernel_error(provide_out, error_message,
             run()
         assert exc_info.value is error
     else:
+        # A missing variant fails closed by default; the padded-output
+        # contract belongs to the opt-in eager fallback.
+        monkeypatch.setenv("VLLM_XPU_ATTN_ALLOW_FALLBACK", "1")
         output = run()
         active = [1, 3]
         reference = ref_paged_attn(
@@ -2650,6 +2658,7 @@ def _run_sink_window_kernel(q, k, v, block_table, sink, use_graph=False):
             block_table=block_table,
             window_size=[_SINKWIN_WINDOW_LEFT, 0],
             s_aux=sink,
+            out=torch.empty_like(q_in),
         )
 
     if not use_graph:

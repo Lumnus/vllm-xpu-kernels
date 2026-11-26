@@ -194,7 +194,8 @@ def ref_attn_pv8(q, k, kv_codes, kv_scales, scale, q_pos):
 
 def run_and_check(q_lens, seq_lens, hq, hkv, head_size, block_size, window,
                   sinks, dtype, dev, pad_bytes=0, fill=None, int8_dot=False,
-                  int8_prefill=0, tol=1.5e-2, return_ref=False):
+                  int8_prefill=0, tol=1.5e-2, return_ref=False,
+                  num_splits_kv=None, max_seqlen_k=None, use_graph=False):
     kc, vc, ks, vs, block_table, keys, values = build_int8_cache(
         seq_lens, block_size, hkv, head_size, dtype, dev, pad_bytes, fill,
         codes=int8_prefill == 3)
@@ -204,23 +205,39 @@ def run_and_check(q_lens, seq_lens, hq, hkv, head_size, block_size, window,
     seqused_k = torch.tensor(seq_lens, dtype=torch.int32, device=dev)
     scale = head_size**-0.5
     out = torch.empty_like(q)
-    flash_attn_varlen_func(q,
-                           kc,
-                           vc,
-                           max(q_lens),
-                           cu_q,
-                           max(seq_lens),
-                           seqused_k=seqused_k,
-                           softmax_scale=scale,
-                           causal=True,
-                           window_size=[window - 1, 0] if window else None,
-                           block_table=block_table,
-                           out=out,
-                           k_descale=ks,
-                           v_descale=vs,
-                           s_aux=sinks,
-                           int8_dot=int8_dot,
-                           int8_prefill=int8_prefill)
+
+    def attn():
+        flash_attn_varlen_func(q,
+                               kc,
+                               vc,
+                               max(q_lens),
+                               cu_q,
+                               max_seqlen_k or max(seq_lens),
+                               seqused_k=seqused_k,
+                               softmax_scale=scale,
+                               causal=True,
+                               window_size=[window - 1, 0] if window else None,
+                               block_table=block_table,
+                               out=out,
+                               k_descale=ks,
+                               v_descale=vs,
+                               s_aux=sinks,
+                               int8_dot=int8_dot,
+                               int8_prefill=int8_prefill,
+                               num_splits_kv=num_splits_kv)
+
+    if use_graph:
+        attn()
+        torch.xpu.synchronize()
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph):
+            attn()
+        # Only the replay writes the output that is checked.
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.xpu.synchronize()
+    else:
+        attn()
     # Prefill rows take int8 Q*K with int8_prefill 2 and 3; decode rows of the
     # batch take it with int8_dot.
     int8_q = (int8_prefill >= 2) if int8_prefill else int8_dot
@@ -373,6 +390,44 @@ def test_varlen_int8_kv_int8_dot(mode, num_heads, head_size, block_size,
     torch.manual_seed(1)
     _, ref16 = run_and_check(*args, fill=0x7F, return_ref=True)
     check_int8_dot_contract(out8, ref8, ref16)
+
+
+# Verify rows with a caller-chosen KV split count, as a graph-captured caller
+# passes one (its capture-time max_seqlen_k would otherwise set the kernel's
+# pick). The spec-decode route forwards the count to the decode kernel for
+# every row. Each count from one split to the 32-split cap must give the
+# reference output, eager and after XPUGraph replay, on rows long enough to
+# split (32 KV tiles and more) and on rows short enough to fall back to one
+# split, and must agree with the kernel's own pick.
+@pytest.mark.parametrize("num_splits_kv", [None, 1, 2, 4, 8, 32])
+@pytest.mark.parametrize("q_lens", [[8], [8, 8, 8, 8], [8, 3, 1, 5]],
+                         ids=["rows8", "rows32", "ragged"])
+@pytest.mark.parametrize("block_size", [64, 1600])
+@pytest.mark.parametrize("int8_dot", [False, True])
+@pytest.mark.parametrize("max_seqlen_k", [None, 262144],
+                         ids=["tight", "capture"])
+@pytest.mark.parametrize("use_graph", [False, True])
+@torch.inference_mode()
+def test_varlen_int8_kv_spec_decode_num_splits(num_splits_kv, q_lens,
+                                               block_size, int8_dot,
+                                               max_seqlen_k, use_graph):
+    if _SPEC_DECODE_MAX_QLEN < 8:
+        pytest.skip("speculative-decode route disabled "
+                    "(VLLM_XPU_SPEC_DECODE_MAX_QLEN)")
+    seq_lens = [8200, 2100, 40, 4101][:len(q_lens)]
+    args = (q_lens, seq_lens, 6, 1, 256, block_size, None, None,
+            torch.bfloat16, "xpu")
+    torch.manual_seed(1)
+    out = run_and_check(*args,
+                        fill=0x7F,
+                        int8_dot=int8_dot,
+                        num_splits_kv=num_splits_kv,
+                        max_seqlen_k=max_seqlen_k,
+                        use_graph=use_graph)
+    if num_splits_kv is not None:
+        torch.manual_seed(1)
+        own = run_and_check(*args, fill=0x7F, int8_dot=int8_dot)
+        torch.testing.assert_close(out, own, atol=1e-2, rtol=1e-2)
 
 
 def test_varlen_int8_kv_int8_dot_refusals():

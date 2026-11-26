@@ -186,7 +186,9 @@ def test_device_host_kv_lens_split_plan_raises(monkeypatch):
         flash_attn_varlen_func(**args)
 
 
-def test_spec_decode_skipped_when_capturing(monkeypatch):
+def test_spec_decode_route_taken_when_capturing(monkeypatch):
+    """Verify rows keep the spec-decode route under capture: the route builds
+    its row metadata with device ops only, so it is capture safe."""
     _require_fa2_xpu()
     monkeypatch.setattr(fai, "_is_xpu_capturing", lambda: True)
     called = {"spec": False, "fwd": False}
@@ -229,8 +231,8 @@ def test_spec_decode_skipped_when_capturing(monkeypatch):
         causal=True,
         out=out,
     )
-    assert called["spec"] is False
-    assert called["fwd"] is True
+    assert called["spec"] is True
+    assert called["fwd"] is False
 
 
 def test_fallback_allowed_when_opt_in_eager(monkeypatch, caplog):
@@ -252,11 +254,6 @@ def test_fallback_allowed_when_opt_in_eager(monkeypatch, caplog):
 @pytest.mark.skipif(
     not hasattr(torch.xpu, "XPUGraph") or not torch.xpu.is_available(),
     reason="torch.xpu.XPUGraph not available")
-@pytest.mark.xfail(
-    reason="FA2 uses work_group_scratch_memory; SYCL Graph / XPUGraph "
-    "support is incomplete on current stacks (see HAL capture notes).",
-    strict=False,
-)
 def test_xpugraph_capture_replay_smoke():
     """Capture→replay on a compiled paged-decode shape when FA2 is present."""
     if not fai.FA2_AVAILABLE:
