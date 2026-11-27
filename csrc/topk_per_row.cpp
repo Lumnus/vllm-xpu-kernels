@@ -3744,6 +3744,113 @@ static ArenaLayout arenaLayout(int64_t width, int64_t topK, size_t budget) {
   return layout;
 }
 
+// The deterministic order (VLLM_XPU_TOPK_DETERMINISTIC=1). The selects above
+// claim output slots with work-group atomics, so the order of a row's indices
+// follows the scheduling of its subgroups, and where keys tie exactly at the
+// cut, so does which of them are taken. canonicalRow() rewrites the topK
+// indices a select left in `out` as a function of the row alone: every column
+// above the cut, the lowest columns among those equal to it, in ascending
+// column order.
+//
+// It reads the select's output only for the cut t (the smallest key taken) and
+// the count of keys taken above it, so it needs the select's set to be exact
+// under the key below: true of the staged, global and job selects, which are
+// exact up to ties. -0 and +0 share a key (the job compares floats, the
+// delegates float bits); NaN rows have no defined top-k and are outside the
+// contract. One extra pass over the row, a group scan per kCanonChunk columns.
+static constexpr int kCanonPerThread = 4;
+static constexpr int kCanonChunk = kNumThreads * kCanonPerThread;
+// A thread's counts above and at the cut share one scanned int: at most
+// kCanonPerThread each, at most kCanonChunk per chunk.
+static constexpr int kCanonShift = 16;
+static_assert(kCanonChunk < (1 << kCanonShift), "the packed counts overlap");
+
+static TOPK_ALWAYS_INLINE uint32_t canonKey(float x) {
+  uint32_t bits = sycl::bit_cast<uint32_t>(x);
+  if (bits == 0x80000000u) bits = 0u;  // -0 orders as +0
+  return keyOf(bits);
+}
+
+static TOPK_ALWAYS_INLINE void canonicalRow(
+    const sycl::nd_item<3>& item,
+    const float* row,
+    int n,
+    int32_t* out,
+    int topK) {
+  const auto group = item.get_group();
+  const int lid = static_cast<int>(item.get_local_id(0));
+  // The select's writes to out are visible to every lane.
+  sycl::group_barrier(group);
+  uint32_t lowest = 0xffffffffu;
+  for (int i = lid; i < topK; i += kNumThreads)
+    lowest = sycl::min(lowest, canonKey(row[out[i]]));
+  const uint32_t t =
+      sycl::reduce_over_group(group, lowest, sycl::minimum<uint32_t>());
+  int aboveLocal = 0;
+  for (int i = lid; i < topK; i += kNumThreads)
+    aboveLocal += canonKey(row[out[i]]) > t ? 1 : 0;
+  const int above =
+      sycl::reduce_over_group(group, aboveLocal, sycl::plus<int>());
+  // Keys equal to t to take, lowest columns first.
+  const int need = topK - above;
+  // Every lane has read out before any lane rewrites it.
+  sycl::group_barrier(group);
+
+  // Columns taken so far, by kind (uniform across the group).
+  int gtSeen = 0;
+  int eqSeen = 0;
+  for (int base = 0; base < n; base += kCanonChunk) {
+    const int first = base + lid * kCanonPerThread;
+    uint32_t keys[kCanonPerThread];
+    int gt = 0;
+    int eq = 0;
+#pragma unroll
+    for (int u = 0; u < kCanonPerThread; ++u) {
+      const int c = first + u;
+      keys[u] = c < n ? canonKey(row[c]) : 0u;
+      gt += (c < n && keys[u] > t) ? 1 : 0;
+      eq += (c < n && keys[u] == t) ? 1 : 0;
+    }
+    const int packed = (gt << kCanonShift) | eq;
+    const int before =
+        sycl::exclusive_scan_over_group(group, packed, sycl::plus<int>());
+    const int chunkTotal =
+        sycl::group_broadcast(group, before + packed, kNumThreads - 1);
+    int gtRank = gtSeen + (before >> kCanonShift);
+    int eqRank = eqSeen + (before & ((1 << kCanonShift) - 1));
+#pragma unroll
+    for (int u = 0; u < kCanonPerThread; ++u) {
+      const int c = first + u;
+      if (c >= n) continue;
+      if (keys[u] > t) {
+        const int slot = gtRank + sycl::min(eqRank, need);
+        if (slot < topK) out[slot] = c;
+        ++gtRank;
+      } else if (keys[u] == t) {
+        if (eqRank < need) {
+          const int slot = gtRank + eqRank;
+          if (slot < topK) out[slot] = c;
+        }
+        ++eqRank;
+      }
+    }
+    gtSeen += chunkTotal >> kCanonShift;
+    eqSeen += chunkTotal & ((1 << kCanonShift) - 1);
+    // Every column of the output is placed (uniform: from the group totals).
+    if (gtSeen >= above && eqSeen >= need) break;
+  }
+}
+
+// Whether the delegate kernel writes the deterministic order: read once per
+// process from VLLM_XPU_TOPK_DETERMINISTIC ("1" on, anything else off).
+static bool deterministicOrder() {
+  static const bool on = [] {
+    const char* v = std::getenv("VLLM_XPU_TOPK_DETERMINISTIC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+  }();
+  return on;
+}
+
 // One work-group per row. Decode rows cover [0, len) with len from seqLens as
 // in top_k_per_row_decode_kernel; prefill rows [rowStarts[r], rowEnds[r]).
 // Output indices are relative to the row's start, -1 past its length.
@@ -3763,7 +3870,8 @@ class top_k_per_row_delegate_kernel {
       int32_t* indices,
       int64_t stride0,
       int64_t topK,
-      int64_t nextN)
+      int64_t nextN,
+      bool deterministic)
       : arena_(arena),
         layout_(layout),
         logits_(logits),
@@ -3774,7 +3882,8 @@ class top_k_per_row_delegate_kernel {
         indices_(indices),
         stride0_(stride0),
         topK_(topK),
-        nextN_(nextN) {}
+        nextN_(nextN),
+        deterministic_(deterministic) {}
 
   TOPK_ALWAYS_INLINE void operator()
       [[sycl::reqd_sub_group_size(SUBGROUP_SIZE)]] (
@@ -3804,11 +3913,11 @@ class top_k_per_row_delegate_kernel {
         out[i] = i < n ? i : -1;
       return;
     }
+    bool done = false;
     if (n >= minDelegateLen(topK) &&
         (n <= layout_.stageCap || n <= layout_.globalCap)) {
       const auto arena = reinterpret_cast<SlmPtr<char>>(
           arena_.template get_multi_ptr<sycl::access::decorated::yes>().get());
-      bool done = false;
       if (n <= layout_.stageCap) {
         const StagedRow staged(
             item, arena, layout_, row + rowStart, n, topK, out);
@@ -3838,12 +3947,12 @@ class top_k_per_row_delegate_kernel {
             break;
         }
       }
-      if (done) return;
       // The job reuses the arena.
-      sycl::group_barrier(item.get_group());
+      if (!done) sycl::group_barrier(item.get_group());
     }
     // The host only launches for stride1 == 1.
-    exactRowJob(item, arena_, row + rowStart, n, out, topK);
+    if (!done) exactRowJob(item, arena_, row + rowStart, n, out, topK);
+    if (deterministic_) canonicalRow(item, row + rowStart, n, out, topK);
   }
 
  private:
@@ -3858,6 +3967,7 @@ class top_k_per_row_delegate_kernel {
   int64_t stride0_;
   int64_t topK_;
   int64_t nextN_;
+  bool deterministic_;  // canonicalRow() after the select
 };
 
 // Launches the kernel for rows that wideRowLayout() accepted. rowA is the
@@ -3884,6 +3994,7 @@ static bool launch(
   const int32_t* rowStarts = kPrefill ? rowA.data_ptr<int32_t>() : nullptr;
   const int32_t* rowEnds = kPrefill ? rowB.data_ptr<int32_t>() : nullptr;
   int32_t* indicesPtr = indices.data_ptr<int32_t>();
+  const bool deterministic = deterministicOrder();
   sycl::range<3> grid(numRows, 1, 1);
   sycl::range<3> block(kNumThreads, 1, 1);
   try {
@@ -3903,7 +4014,8 @@ static bool launch(
           indicesPtr,
           stride0,
           topK,
-          nextN);
+          nextN,
+          deterministic);
       cgh.parallel_for(sycl::nd_range<3>(grid * block, block), kernel);
     });
   } catch (const sycl::exception& e) {
@@ -4143,6 +4255,10 @@ void top_k_per_row_decode(
       return;
     }
   }
+  if (vllm::delegate_topk::deterministicOrder())
+    TORCH_WARN_ONCE(
+        "top_k_per_row: VLLM_XPU_TOPK_DETERMINISTIC=1, but this launch runs "
+        "the radix kernels, whose output order is not deterministic");
 
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kSplitWorkThreshold = 200 * 1000;
@@ -4312,6 +4428,10 @@ void top_k_per_row_prefill(
       return;
     }
   }
+  if (vllm::delegate_topk::deterministicOrder())
+    TORCH_WARN_ONCE(
+        "top_k_per_row: VLLM_XPU_TOPK_DETERMINISTIC=1, but this launch runs "
+        "the radix kernels, whose output order is not deterministic");
 
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kNumThreadsPerBlock = 512;
