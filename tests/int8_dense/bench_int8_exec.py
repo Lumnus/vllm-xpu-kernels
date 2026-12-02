@@ -276,9 +276,11 @@ def make_moe(seed, n_local, ep):
     w2 = torch.randint(0, 256, (n_local, H, INTER // 2), dtype=torch.uint8, generator=g)
     s13 = (torch.rand(n_local, 2 * INTER, H // G, generator=g) * 0.004 + 0.001).to(torch.bfloat16)
     s2 = (torch.rand(n_local, H, INTER // G, generator=g) * 0.004 + 0.001).to(torch.bfloat16)
-    return XpuFusedMoe(w13.to(DEV), s13.to(DEV), None, w2.to(DEV), s2.to(DEV), None,
+    impl = XpuFusedMoe(w13.to(DEV), s13.to(DEV), None, w2.to(DEV), s2.to(DEV), None,
                        n_experts_per_token=TOPK, activation="silu", num_experts=n_local,
                        ep_rank=0, ep_size=ep)
+    impl.prepack_weights()
+    return impl
 
 
 def routing(T, seed, skew=0.8):

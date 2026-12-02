@@ -285,6 +285,7 @@ def test_fused_moe(m, n, k, e, topk, dtype, w_dtype, has_bias, activation,
                 activation_situ_linear_beta=(
                     25.0 if activation == "situ" else None),
             )
+    fused_moe_impl.prepack_weights()
 
     def run(hidden_states, topk_weights, topk_ids, impl=fused_moe_impl):
         output = torch.empty_like(ref_out)
@@ -357,6 +358,7 @@ def test_fused_moe_hooks(m, n, k, e, topk, dtype):
         activation="silu",
         num_experts=e,
     )
+    fused_moe_impl.prepack_weights()
 
     flat_experts = expert_indices.view(-1).long()
     calls = []
@@ -485,6 +487,7 @@ def test_fused_moe_int4(m, n, k, e, topk, dtype, has_bias):
                 activation="silu",
                 num_experts=e,
             )
+    fused_moe_impl.prepack_weights()
 
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
@@ -533,6 +536,7 @@ def test_fused_moe_int4_ids_valid(m, ep_rank):
                        w2_scales=w2_s, w2_bias=None, n_experts_per_token=topk,
                        activation="silu", num_experts=local, ep_rank=ep_rank,
                        ep_size=ep_size, expert_map=expert_map)
+    impl.prepack_weights()
 
     a = torch.randn((m, hidden_size), device=DEVICE, dtype=dtype) / 16
     weights, ids = torch.topk(
@@ -696,6 +700,7 @@ def test_fused_moe_mxfp4(m, n, k, e, topk, dtype, has_bias, activation):
                 activation_situ_linear_beta=(
                     25.0 if activation == "situ" else None),
             )
+    fused_moe_impl.prepack_weights()
 
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
@@ -831,6 +836,7 @@ def test_fused_moe_mxfp8(m, n, k, e, topk, dtype, has_bias):
         activation="silu",
         num_experts=e,
     )
+    fused_moe_impl.prepack_weights()
     assert fused_moe_impl.is_mxfp8
     assert fused_moe_impl._use_ref is False
 
@@ -952,6 +958,7 @@ def test_fused_moe_fp8block(m, n, k, e, topk, dtype, has_bias):
         activation="silu",
         num_experts=e,
     )
+    fused_moe_impl.prepack_weights()
     assert fused_moe_impl.is_block_fp8
     assert fused_moe_impl.gemm1_wei_scales is not None
     assert fused_moe_impl.w13.dtype == torch.float8_e4m3fn
@@ -1099,6 +1106,7 @@ def test_fused_moe_ep(m, n, k, e, topk, ep_rank, ep_size, dtype, w_dtype,
                 ep_rank=ep_rank,
                 ep_size=ep_size,
             )
+    fused_moe_impl.prepack_weights()
 
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
@@ -1154,6 +1162,7 @@ def test_fused_moe_explicit_expert_map_without_ep(m, n, k, ep_rank):
         ep_size=1,
         expert_map=expert_map,
     )
+    fused_moe_impl.prepack_weights()
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
         output=output,
@@ -1274,6 +1283,7 @@ def test_fused_moe_int4_ep(m, n, k, e, topk, ep_rank, ep_size, dtype,
                 ep_rank=ep_rank,
                 ep_size=ep_size,
             )
+    fused_moe_impl.prepack_weights()
 
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
@@ -1398,6 +1408,7 @@ def test_fused_moe_mxfp4_ep(m, n, k, e, topk, ep_rank, ep_size, dtype,
                 ep_rank=ep_rank,
                 ep_size=ep_size,
             )
+    fused_moe_impl.prepack_weights()
 
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
@@ -1471,6 +1482,7 @@ def test_fused_moe_clamp_limit(m, n, k, e, topk, dtype, gemm1_clamp_limit):
                 num_experts=e,
                 gemm1_clamp_limit=gemm1_clamp_limit,
             )
+    fused_moe_impl.prepack_weights()
 
     output = torch.empty_like(ref_out)
     fused_moe_impl.apply(
@@ -1522,6 +1534,7 @@ def test_fused_moe_int4_padding_rows_need_no_mask():
         w2_scales=make_s(e, hidden_size, intermediate_size // group_size),
         w2_bias=None, n_experts_per_token=topk, activation="silu",
         num_experts=e)
+    impl.prepack_weights()
     m, pad = 24, 5
     a = torch.randn((m, hidden_size), device=DEVICE, dtype=dtype) / 16
     weights, ids = torch.topk(
@@ -1577,6 +1590,7 @@ def test_fused_moe_int4_w4a8_padding_rows_and_counts(ep_rank):
         w2_bias=None, n_experts_per_token=topk, activation="silu",
         num_experts=local, ep_rank=ep_rank or 0, ep_size=ep_size,
         expert_map=expert_map)
+    impl.prepack_weights()
     m, pad = 24, 5
     a = torch.randn((m, hidden_size), device=DEVICE, dtype=dtype) / 16
     weights, ids = torch.topk(
@@ -1652,6 +1666,7 @@ def test_fused_moe_int4_w4a8_fused_decode_bits(ep_rank, m, pad_ids,
         w2_bias=None, n_experts_per_token=topk, activation="silu",
         num_experts=local, ep_rank=ep_rank or 0, ep_size=ep_size,
         expert_map=expert_map)
+    impl.prepack_weights()
     pad = 3
     a = torch.randn((m + pad, hidden_size), device=DEVICE, dtype=dtype) / 4
     a[:, :16] *= 20  # outlier channels, as in the HC streams

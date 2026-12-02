@@ -76,6 +76,7 @@ def test_int4_weights_in_host_memory_stay_there():
                           n_experts_per_token=topk,
                           activation="silu",
                           num_experts=e)
+        moe.prepack_weights()
         out = torch.empty_like(x)
         moe.apply(out, x, topk_w, topk_ids)
         return out
@@ -139,6 +140,7 @@ def test_int4_weights_and_scales_in_host_memory(tokens):
                           n_experts_per_token=topk,
                           activation="silu",
                           num_experts=e)
+        moe.prepack_weights()
         out = torch.empty_like(x)
         moe.apply(out, x, topk_w, topk_ids)
         torch.xpu.synchronize()
