@@ -64,10 +64,29 @@ do around the layer; neither changes a value:
           ``T(1 / (1 + exp(-logit)))`` itself (different bits: the device's
           exp against torch's sigmoid kernel, at most one T ulp of the
           gate), so the caller drops the sigmoid too.
+
+``VLLM_XPU_MOE_W4A8_WORKSPACE`` (default 1, read once at import): the
+temporaries of one call (the routed-row copies, both GEMM outputs, the SiLU
+output and the int8 rows and scales around them, about 5.5 KiB per routed row
+for hidden 2048 / intermediate 512, 312 MiB at 4096 tokens x top-8) are views
+of one buffer per (device, dtype) that is allocated at the first call and
+held, instead of six ``torch.empty`` per layer call. The first call of a
+process is the memory profile's run at ``max_num_batched_tokens``, so the
+buffer is steady memory when the KV cache is sized and a burst of full chunks
+no longer grows the allocator's reserve by the size of the temporaries.
+Views start at multiples of 256 bytes; the buffer grows (one log line) only
+for a call of more routes than any before. The GEMM output ``g2`` reuses the
+region of the routed-row copy and ``g1``, dead by then; the values are those
+of the per-call path, only the memory comes from elsewhere. 0 restores the
+per-call allocations. One buffer serves every layer, so the calls of a
+process must be ordered on one stream.
 """
 
+import functools
+import logging
+import math
 import os
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -76,6 +95,10 @@ GROUP = 128
 STOCK_PREP_ENV = "VLLM_XPU_W4A8_STOCK_PREP"
 _STOCK_PREP = os.environ.get(STOCK_PREP_ENV, "0").strip().upper() in (
     "1", "TRUE", "YES", "ON")
+
+WORKSPACE_ENV = "VLLM_XPU_MOE_W4A8_WORKSPACE"
+_WORKSPACE = os.environ.get(WORKSPACE_ENV, "1").strip().upper() not in (
+    "0", "FALSE", "NO", "OFF")
 
 # The grouped GEMM's M tile. The kernel's own rule divides the routed-row
 # buffer (T * top_k: every route of the call, owned by this rank or not) by
@@ -336,19 +359,141 @@ def _log_tile_once(n_moe: int, impl, tile: Optional[str]) -> None:
         n_moe, impl.num_experts, impl.total_experts_num, tile or "op's choice")
 
 
-def quant_rows(x: torch.Tensor):
-    """Symmetric dynamic int8 per row: (int8 [T, H], fp32 scale [T, 1])."""
+def workspace_enabled() -> bool:
+    """VLLM_XPU_MOE_W4A8_WORKSPACE as read at import (default on)."""
+    return _WORKSPACE
+
+
+_WS_ALIGN = 256
+_WS = {}  # (device, dtype of the GEMM outputs) -> uint8 buffer
+
+
+@functools.lru_cache(maxsize=None)
+def _esize(dtype: torch.dtype) -> int:
+    return torch.empty((), dtype=dtype, device="meta").element_size()
+
+
+def _up(x: int) -> int:
+    return -(-x // _WS_ALIGN) * _WS_ALIGN
+
+
+class WorkspaceLayout(NamedTuple):
+    """Byte offsets of the temporaries of one call inside the buffer.
+
+    remapped / g2 / hq / g1 share the first region: ``remapped`` (the routed
+    rows as fp8; the fused path's int8 ``aq``) at 0 and ``g1`` at ``g1``, and
+    ``g2`` at 0 over both once they are dead; ``hq`` (the entry rows
+    quantized by ``quant_rows``) sits on ``g1``'s offset, since the remap has
+    consumed it before gemm1 writes ``g1``. Each of the others has its own
+    range."""
+    remapped: int
+    g2: int
+    hq: int
+    g1: int
+    act: int
+    q2: int  # the int8 rows of the SiLU output (aq / the fused q2)
+    sc: int  # remapped_sc / the fused asc
+    unp: int
+    hsc: int  # the scales of hq
+    asc: int  # the scales of q2 (per 128 columns for the fused epilogue)
+    meta: int  # the fused path's int32 tile map
+    total: int
+
+
+@functools.lru_cache(maxsize=256)
+def workspace_layout(n: int, rows: int, hidden: int, inter: int,
+                     esize: int) -> WorkspaceLayout:
+    """Layout for a call of ``rows`` token rows, ``n`` routed rows, GEMM
+    output elements of ``esize`` bytes."""
+    o_g1 = _up(n * hidden)
+    g1_slot = _up(max(n * 2 * inter * esize, rows * hidden))
+    region0 = max(o_g1 + g1_slot, _up(n * hidden * esize))
+    act = region0
+    q2 = act + _up(n * inter * esize)
+    sc = q2 + _up(n * inter)
+    unp = sc + _up(n * 4)
+    hsc = unp + _up(n * 4)
+    asc = hsc + _up(rows * 4)
+    meta = asc + _up(n * 4 * max(1, inter // GROUP))
+    total = meta + _up((2 + 3 * min(n, FUSED_MAX_ROUTES)) * 4)
+    return WorkspaceLayout(0, 0, o_g1, o_g1, act, q2, sc, unp, hsc, asc, meta,
+                           total)
+
+
+def _workspace_buffer(dev, dtype, need: int, n: int) -> torch.Tensor:
+    """The (device, dtype) buffer, allocated or regrown to ``need`` bytes."""
+    key = (dev, dtype)
+    buf = _WS.get(key)
+    if buf is not None and buf.numel() >= need:
+        return buf
+    had = 0 if buf is None else buf.numel()
+    buf = None
+    _WS[key] = None  # the smaller buffer goes before the larger is allocated
+    buf = _WS[key] = torch.empty(need, dtype=torch.uint8, device=dev)
+    logging.getLogger("vllm_xpu_kernels").warning(
+        "W4A8 MoE workspace on %s (%s): %.1f MiB for a call of %d routed "
+        "rows (was %.1f MiB); held for the process, %s=0 restores the "
+        "per-call temporaries", dev, dtype, need / 2**20, n, had / 2**20,
+        WORKSPACE_ENV)
+    return buf
+
+
+def _carve(buf: torch.Tensor, off: int, dtype: torch.dtype, shape):
+    nbytes = math.prod(shape) * _esize(dtype)
+    return buf[off:off + nbytes].view(dtype).view(shape)
+
+
+class _Slots:
+    """The temporaries of one call: views of the workspace, or fresh
+    ``torch.empty`` tensors when VLLM_XPU_MOE_W4A8_WORKSPACE=0."""
+    __slots__ = ("dev", "buf", "lay")
+
+    def __init__(self, dev, dtype, n: int, rows: int, hidden: int,
+                 inter: int):
+        self.dev = dev
+        if _WORKSPACE:
+            self.lay = workspace_layout(n, rows, hidden, inter,
+                                        _esize(dtype))
+            self.buf = _workspace_buffer(dev, dtype, self.lay.total, n)
+        else:
+            self.lay = self.buf = None
+
+    def get(self, slot: str, dtype: torch.dtype, shape):
+        if self.buf is None:
+            return torch.empty(shape, dtype=dtype, device=self.dev)
+        return _carve(self.buf, getattr(self.lay, slot), dtype, shape)
+
+    def quant_out(self, qslot: str, sslot: str, shape):
+        """``out`` for quant_rows: int8 [rows, K] and fp32 [rows, 1] views;
+        None (quant_rows allocates) when the workspace is off."""
+        if self.buf is None:
+            return None
+        return (self.get(qslot, torch.int8, shape),
+                self.get(sslot, torch.float32, (shape[0], 1)))
+
+
+def quant_rows(x: torch.Tensor, out=None):
+    """Symmetric dynamic int8 per row: (int8 [T, H], fp32 scale [T, 1]).
+    ``out``: optional (q, s) tensors of those shapes to write into."""
     t = x.shape[0]
-    q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
-    s = torch.empty((t, 1), dtype=torch.float32, device=x.device)
+    if out is None:
+        q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
+        s = torch.empty((t, 1), dtype=torch.float32, device=x.device)
+    else:
+        q, s = out
     if t == 0:
         return q, s
     try:
         torch.ops._C.dynamic_per_token_scaled_int8_quant(q, x.contiguous(), s)
     except (AttributeError, RuntimeError):
         xf = x.float()
-        s = (xf.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(1e-10)
-        q = torch.round(xf / s).clamp_(-128, 127).to(torch.int8)
+        sf = (xf.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(1e-10)
+        qf = torch.round(xf / sf).clamp_(-128, 127).to(torch.int8)
+        if out is None:
+            q, s = qf, sf
+        else:
+            q.copy_(qf)
+            s.copy_(sf)
     return q, s
 
 
@@ -427,17 +572,17 @@ def apply(impl,
                                 expert_map, rows_per_expert, tile_m, x_q,
                                 shared)
 
+    sl = _Slots(dev, output.dtype, n_moe, num_rows, hidden, inter)
     if _entry_rows_ok(x_q, hs):
         hq, hsc = x_q
         hsc = hsc.reshape(-1, 1)
     else:
-        hq, hsc = quant_rows(hs)
+        hq, hsc = quant_rows(hs, sl.quant_out("hq", "hsc", hs.shape))
     # The stock remap copies bytes (e4m3 = uint8 path) and routes the
     # per-token scale ([T, 1] -> block_k = hidden) with them.
-    remapped = torch.empty((n_moe, hidden), dtype=torch.float8_e4m3fn,
-                           device=dev)
-    remapped_sc = torch.empty((n_moe, 1), dtype=torch.float32, device=dev)
-    unp = torch.empty((num_rows, topk), dtype=torch.int32, device=dev)
+    remapped = sl.get("remapped", torch.float8_e4m3fn, (n_moe, hidden))
+    remapped_sc = sl.get("sc", torch.float32, (n_moe, 1))
+    unp = sl.get("unp", torch.int32, (num_rows, topk))
     torch.ops._moe_C.remap_hidden_states(
         hidden_states=hq.view(torch.float8_e4m3fn),
         hidden_states_scales=hsc,
@@ -461,21 +606,22 @@ def apply(impl,
             logging.getLogger("vllm_xpu_kernels").warning(
                 "W4A8 MoE fused gemm1 epilogue on (silu*up -> int8, "
                 "per-row x 128-col scales; inter=%d)", inter)
-        aq = torch.empty((n_moe, inter), dtype=torch.int8, device=dev)
-        asc = torch.empty((n_moe, inter // 128), dtype=torch.float32,
-                          device=dev)
+        aq = sl.get("q2", torch.int8, (n_moe, inter))
+        asc = sl.get("asc", torch.float32, (n_moe, inter // 128))
         glu(remapped.view(torch.int8), remapped_sc, impl.w13,
             impl.gemm1_wei_scales, impl.w13_bias, aq, asc, rows_per_expert,
             inter, hidden, impl.num_experts)
     else:
-        g1 = torch.empty((n_moe, 2 * inter), dtype=output.dtype, device=dev)
+        g1 = sl.get("g1", output.dtype, (n_moe, 2 * inter))
         op(remapped.view(torch.int8), remapped_sc, impl.w13,
            impl.gemm1_wei_scales, impl.w13_bias, g1, rows_per_expert,
            2 * inter, hidden, impl.num_experts, tile)
-        act = torch.empty((n_moe, inter), dtype=output.dtype, device=dev)
+        act = sl.get("act", output.dtype, (n_moe, inter))
         impl.act_func(act, g1)
-        aq, asc = quant_rows(act)
-    g2 = torch.empty((n_moe, hidden), dtype=output.dtype, device=dev)
+        aq, asc = quant_rows(act, sl.quant_out("q2", "asc", (n_moe, inter)))
+    # g2 takes the region of remapped and g1: gemm1 consumed remapped, and
+    # act_func consumed g1, in stream order before gemm2 writes g2.
+    g2 = sl.get("g2", output.dtype, (n_moe, hidden))
     op(aq, asc, impl.w2, impl.gemm2_wei_scales, impl.w2_bias, g2,
        rows_per_expert, hidden, inter, impl.num_experts, tile)
     return _gather(output, g2, topk_weights, unp, impl.num_experts, shared)
@@ -495,10 +641,11 @@ def _apply_fused(impl, output, hs, topk_weights, topk_ids, expert_map,
     dev = hs.device
     _log_fused_moe_once(_FUSED, tile_m)
     umt = fused_umt(n_moe, tile_m, impl.num_experts)
-    ws = torch.empty((2 + 3 * umt, ), dtype=torch.int32, device=dev)
-    aq = torch.empty((n_moe, hidden), dtype=torch.int8, device=dev)
-    asc = torch.empty((n_moe, ), dtype=torch.float32, device=dev)
-    unp = torch.empty((num_rows, topk), dtype=torch.int32, device=dev)
+    sl = _Slots(dev, output.dtype, n_moe, num_rows, hidden, inter)
+    ws = sl.get("meta", torch.int32, (2 + 3 * umt, ))
+    aq = sl.get("remapped", torch.int8, (n_moe, hidden))
+    asc = sl.get("sc", torch.float32, (n_moe, ))
+    unp = sl.get("unp", torch.int32, (num_rows, topk))
     # 1 + 2: map (rows_per_expert, route -> row, tiles), quant + gather; or
     # the gather of the rows quantized at the MoE entry.
     gather_q = load_gather_q_op() if _entry_rows_ok(x_q, hs) else None
@@ -511,21 +658,22 @@ def _apply_fused(impl, output, hs, topk_weights, topk_ids, expert_map,
                     ws, impl.total_experts_num, impl.local_experts_num,
                     tile_m)
     # 3: gemm1 over the tile map.
-    g1 = torch.empty((n_moe, 2 * inter), dtype=output.dtype, device=dev)
+    g1 = sl.get("g1", output.dtype, (n_moe, 2 * inter))
     tile_gemm(aq, asc, impl.w13, impl.gemm1_wei_scales, impl.w13_bias, g1,
               ws, 2 * inter, hidden, tile_m)
     # 4: silu_and_mul + the per-token quant of its output.
     if _FUSED == 1:
-        q2 = torch.empty((n_moe, inter), dtype=torch.int8, device=dev)
-        s2 = torch.empty((n_moe, ), dtype=torch.float32, device=dev)
+        q2 = sl.get("q2", torch.int8, (n_moe, inter))
+        s2 = sl.get("asc", torch.float32, (n_moe, ))
         silu_quant(g1, q2, s2, ws)
     else:
-        act = torch.empty((n_moe, inter), dtype=output.dtype, device=dev)
+        act = sl.get("act", output.dtype, (n_moe, inter))
         impl.act_func(act, g1)
-        q2, s2 = quant_rows(act)
+        q2, s2 = quant_rows(act, sl.quant_out("q2", "asc", (n_moe, inter)))
         s2 = s2.view(-1)
-    # 5: gemm2 over the tile map; then the stock gather through the map.
-    g2 = torch.empty((n_moe, hidden), dtype=output.dtype, device=dev)
+    # 5: gemm2 over the tile map; then the stock gather through the map. g2
+    # takes the region of aq and g1 (consumed by gemm1 and by 4).
+    g2 = sl.get("g2", output.dtype, (n_moe, hidden))
     tile_gemm(q2, s2, impl.w2, impl.gemm2_wei_scales, impl.w2_bias, g2, ws,
               hidden, inter, tile_m)
     return _gather(output, g2, topk_weights, unp, impl.num_experts, shared)
