@@ -194,6 +194,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "fused_kv_compress_norm_rope_insert_sparse_attn",
       torch::kXPU,
       &fused_kv_compress_norm_rope_insert_sparse_attn);
+  // Qwen4Exp QSA prefill over the union of each query tile's selected
+  // blocks: writes the gated BF16 attention output into `out`. `workspace`
+  // is int32, at least tiles * (2 * tile_rows * 520 + 1) elements.
+  xpu_ops.def(
+      "qsa_union_prefill(Tensor! out, Tensor q, Tensor k_cache, "
+      "Tensor v_cache, Tensor indices, Tensor block_table, "
+      "Tensor token_to_req, Tensor gate, Tensor! workspace, "
+      "float softmax_scale, float output_scale, int tile_rows, "
+      "Tensor? k_scale, Tensor? v_scale) -> ()");
+  xpu_ops.impl("qsa_union_prefill", torch::kXPU, &qsa_union_prefill);
+
   // Fused QK-Norm + RoPE + KV-Cache-Write + FP8 Q Quantization.
   // Returns q_scale: [num_tokens, num_q_heads] (per-token-per-head).
   xpu_ops.def(
